@@ -2,7 +2,10 @@
 //
 // EMA(5) crosses above EMA(34) while the EMA(50) trend filter is rising,
 // take-profit +1.5% from the entry fill price, one position at a time sized
-// at 15% of equity. Long only, no leverage, no shorts.
+// at 15% of equity. Long only, no leverage, no shorts. An exit the market
+// rejects (e.g. the open gapped past max_slippage_bps) is retried on the
+// following bars until it fills, instead of leaving the bot stranded in
+// the position with its exit signal already consumed.
 //
 // Every decision is a pure function of the bars and fills received: no
 // clock, no randomness, no network, no files. Two runs on the same data
@@ -63,15 +66,32 @@ class SlowTrendRider {
   private prevGap: number | null = null;
   // Fill price (raw price units) of the open position, from the buy fill.
   private entryPrice: number | null = null;
+  // True when an exit was decided (fresh cross-down or take-profit) but the
+  // market rejected the sell: retry it on the following bars until it fills.
+  private exitPending = false;
 
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
     // The batch's account already reflects this bar's fills (the shim folds
     // them in before this callback), so a flat account means no position.
     const qty = state.positions.get(SYMBOL)?.qty ?? 0n;
-    if (qty === 0n) this.entryPrice = null;
+    if (qty === 0n) {
+      this.entryPrice = null;
+      this.exitPending = false;
+    }
     for (const f of batch.fills) {
-      if (f.symbol === SYMBOL && f.status === "filled" && f.side === "buy") {
+      if (f.symbol !== SYMBOL) continue;
+      if (f.side === "buy" && f.status === "filled") {
         this.entryPrice = Number(f.price);
+      } else if (f.side === "sell" && f.status === "filled") {
+        // Our exit filled: the position is closed.
+        this.exitPending = false;
+      } else if (f.side === "sell" && f.status === "rejected") {
+        // The exit was decided but the market refused it — in practice a
+        // gap past max_slippage_bps. Without a retry the bot would sit in
+        // the position until the next *fresh* cross-down, which may never
+        // come in a steady downtrend (the gap stays negative), so keep the
+        // exit pending and retry it on the following bars.
+        this.exitPending = true;
       }
     }
 
@@ -99,11 +119,12 @@ class SlowTrendRider {
     if (state.warmingUp) return [];
 
     if (qty > 0n) {
-      // In position: exit on a fresh cross-down or on take-profit.
+      // In position: exit on a fresh cross-down, on take-profit, or on a
+      // pending retry of an exit the market rejected.
       const tpHit =
         this.entryPrice !== null &&
         close >= this.entryPrice * (1 + TAKE_PROFIT_BPS / 10000);
-      if (crossDown || tpHit) {
+      if (crossDown || tpHit || this.exitPending) {
         return [
           {
             side: "sell",
